@@ -44,12 +44,15 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.ui.PlayerView
 import androidx.media3.ui.SubtitleView
@@ -89,10 +92,12 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_SOURCE_TYPE = "SOURCE_TYPE"
         const val EXTRA_DLNA_SESSION_ID = "DLNA_SESSION_ID"
         const val EXTRA_RELEASE_DLNA_MEDIA = "RELEASE_DLNA_MEDIA"
+        const val EXTRA_DLNA_MEDIA_ENDED = "DLNA_MEDIA_ENDED"
         const val EXTRA_RTP_PORT = "RTP_PORT"
         const val EXTRA_SESSION_ID = "SESSION_ID"
 
         // 广播 Action
+        const val ACTION_DLNA_PLAYER_READY = "top.jast.miracastreceiver.ACTION_DLNA_PLAYER_READY"
         const val ACTION_PLAY = "top.jast.miracastreceiver.ACTION_PLAY"
         const val ACTION_PAUSE = "top.jast.miracastreceiver.ACTION_PAUSE"
         const val ACTION_STOP = "top.jast.miracastreceiver.ACTION_STOP"
@@ -268,7 +273,8 @@ class PlayerActivity : AppCompatActivity() {
                 ACTION_SET_QUALITY_URL -> {
                     val uri = intent.getStringExtra(EXTRA_QUALITY_URI)
                     if (!uri.isNullOrBlank()) {
-                        playMedia(uri)
+                        val resumePositionMs = player?.currentPosition?.takeIf { it > 0L } ?: 0L
+                        playMedia(uri, initialPositionMs = resumePositionMs)
                     }
                 }
             }
@@ -282,6 +288,7 @@ class PlayerActivity : AppCompatActivity() {
 
         initViews()
         initPlayer()
+        registerControlReceiver()
         handleIntent(intent)
         val airPlaySubtitles = findViewById<SubtitleView>(R.id.airplay_subtitles)
         airPlaySubtitles.setUserDefaultStyle()
@@ -293,7 +300,6 @@ class PlayerActivity : AppCompatActivity() {
                 airPlaySubtitles.visibility = if (visible) View.VISIBLE else View.GONE
             }
         }
-        registerControlReceiver()
 
         Timber.i("PlayerActivity created")
     }
@@ -389,7 +395,15 @@ class PlayerActivity : AppCompatActivity() {
                 if (mimeType == MimeTypes.VIDEO_H264) codecs.filter { it.softwareOnly } else codecs
             }
         }
+        val httpDataSourceFactory = DefaultHttpDataSource.Factory()
+            .setAllowCrossProtocolRedirects(true)
+            .setConnectTimeoutMs(15_000)
+            .setReadTimeoutMs(20_000)
+        val mediaSourceFactory = DefaultMediaSourceFactory(
+            DefaultDataSource.Factory(this, httpDataSourceFactory)
+        )
         player = ExoPlayer.Builder(this, renderersFactory)
+            .setMediaSourceFactory(mediaSourceFactory)
             .setTrackSelector(trackSelector!!)
             .setLoadControl(loadControl)
             .build()
@@ -408,12 +422,14 @@ class PlayerActivity : AppCompatActivity() {
                             Player.STATE_BUFFERING -> {
                                 Timber.d("Player state: BUFFERING")
                                 tvStatus.text = getString(R.string.status_buffering)
+                                reportPlaybackPosition()
                             }
                             Player.STATE_READY -> {
                                 Timber.d("Player state: READY")
                                 tvError.visibility = View.GONE
                                 tvStatus.text = getString(R.string.playing)
                                 adaptOrientationToVideo()
+                                reportPlaybackPosition()
                                 startProgressUpdates()
                             }
                             Player.STATE_ENDED -> {
@@ -724,6 +740,18 @@ class PlayerActivity : AppCompatActivity() {
         } else {
             playMedia(uri)
         }
+        reportDlnaPlayerReady()
+    }
+
+    private fun reportDlnaPlayerReady() {
+        if (castToken != null) return
+        val sessionId = intent.getLongExtra(EXTRA_DLNA_SESSION_ID, -1L)
+        if (sessionId == -1L) return
+        sendBroadcast(Intent(ACTION_DLNA_PLAYER_READY).apply {
+            putExtra(EXTRA_DLNA_SESSION_ID, sessionId)
+            putExtra(PlaybackSessions.EXTRA_SESSION, playbackSessionId)
+            setPackage(packageName)
+        })
     }
 
     private fun startAirPlayMirrorPlayback() {
@@ -874,7 +902,7 @@ class PlayerActivity : AppCompatActivity() {
         showRotateButton(focus = false)
     }
 
-    private fun playMedia(uri: String) {
+    private fun playMedia(uri: String, initialPositionMs: Long = 0L) {
         Timber.i("Playing media: $uri")
         isMiracastSession = false
         isAirPlayMirrorSession = false
@@ -905,7 +933,9 @@ class PlayerActivity : AppCompatActivity() {
             }
             if (playlist.size > 1 && items.isNotEmpty()) {
                 val videoIndex = playlist.take(currentIndex + 1).count { !isImageUri(it) } - 1
-                player?.setMediaItems(items, videoIndex.coerceAtLeast(0), 0L)
+                player?.setMediaItems(items, videoIndex.coerceAtLeast(0), initialPositionMs)
+            } else if (initialPositionMs > 0L) {
+                player?.setMediaItem(mediaItem, initialPositionMs)
             } else {
                 player?.setMediaItem(mediaItem)
             }
@@ -1076,7 +1106,7 @@ class PlayerActivity : AppCompatActivity() {
             playCurrent()
         } else {
             updateBufferingState(false)
-            reportPlaybackStopped()
+            reportPlaybackStopped(mediaEnded = !loopImages)
         }
     }
 
@@ -1629,14 +1659,17 @@ class PlayerActivity : AppCompatActivity() {
         val sessionId = intent.getLongExtra(EXTRA_DLNA_SESSION_ID, -1L)
         if (sessionId == -1L) return
         val currentPlayer = player ?: return
-        val position = currentPlayer.currentPosition
+        if (currentPlayer.playbackState == Player.STATE_IDLE) return
+        val position = currentPlayer.currentPosition.coerceAtLeast(0L)
         val duration = currentPlayer.duration.takeIf { it > 0 } ?: 0L
+        val isBuffering = currentPlayer.playbackState == Player.STATE_BUFFERING && currentPlayer.playWhenReady
 
         // 发送广播以更新 DLNA renderer 状态
         val intent = Intent("top.jast.miracastreceiver.ACTION_UPDATE_POSITION").apply {
             putExtra("position", position)
             putExtra("duration", duration)
             putExtra("is_playing", currentPlayer.isPlaying)
+            putExtra("is_buffering", isBuffering)
             putExtra(EXTRA_DLNA_SESSION_ID, sessionId)
             setPackage(packageName)
         }
@@ -1647,7 +1680,11 @@ class PlayerActivity : AppCompatActivity() {
      * TV 端本地退出/播放结束时通知 DLNA 渲染器状态归零，
      * 否则 Emby 会一直认为该设备处于播放中，无法取消投屏或切换到新文件。
      */
-    private fun reportPlaybackStopped(endCastSession: Boolean = false, releaseDlnaMedia: Boolean = false) {
+    private fun reportPlaybackStopped(
+        endCastSession: Boolean = false,
+        releaseDlnaMedia: Boolean = false,
+        mediaEnded: Boolean = false
+    ) {
         if (castToken != null) {
             reportCastState("IDLE", castIdleReason ?: "CANCELLED", endSession = endCastSession)
             return
@@ -1657,6 +1694,7 @@ class PlayerActivity : AppCompatActivity() {
         val intent = Intent(ACTION_PLAYBACK_STOPPED).apply {
             putExtra(EXTRA_DLNA_SESSION_ID, sessionId)
             putExtra(EXTRA_RELEASE_DLNA_MEDIA, releaseDlnaMedia)
+            putExtra(EXTRA_DLNA_MEDIA_ENDED, mediaEnded)
             setPackage(packageName)
         }
         sendBroadcast(intent)

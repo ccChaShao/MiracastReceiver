@@ -26,7 +26,9 @@ class DlnaMediaRenderer {
         var duration: Long = 0L,
         var playlist: List<String> = emptyList(),
         var currentIndex: Int = 0,
-        var playbackSpeed: Float = 1f
+        var playbackSpeed: Float = 1f,
+        var nextUri: String = "",
+        var nextMetadata: String = ""
     )
 
     private var state = MediaState()
@@ -52,9 +54,31 @@ class DlnaMediaRenderer {
         state.metadata = metadata
         state.playlist = parsePlaylist(state.uri, metadata)
         state.currentIndex = state.playlist.indexOf(state.uri).takeIf { it >= 0 } ?: 0
+        state.position = 0L
+        state.duration = 0L
+        state.nextUri = ""
+        state.nextMetadata = ""
         state.transportState = TransportState.STOPPED
         Timber.i("DLNA SetAVTransportURI: ${state.uri}, playlist size=${state.playlist.size}")
         onSetUri?.invoke(state.uri, metadata)
+    }
+
+    @Synchronized
+    fun setNextAVTransportURI(uri: String, metadata: String) {
+        if (state.uri.isBlank()) return
+        val decoded = decodeXmlEntities(uri).trim()
+        state.nextUri = decoded
+        state.nextMetadata = if (decoded.isBlank()) "" else metadata
+        Timber.i("DLNA SetNextAVTransportURI queued: ${state.nextUri}")
+    }
+
+    @Synchronized
+    fun advanceToNextUri(sessionId: Long): Boolean {
+        if (sessionId != mediaSessionId || state.nextUri.isBlank()) return false
+        val upcomingUri = state.nextUri
+        val upcomingMetadata = state.nextMetadata
+        setAVTransportURI(upcomingUri, upcomingMetadata)
+        return true
     }
 
     @Synchronized
@@ -81,9 +105,18 @@ class DlnaMediaRenderer {
     }
 
     @Synchronized
-    fun seek(target: String) {
+    fun seek(target: String, unit: String = "REL_TIME") {
         if (state.uri.isBlank()) return
+        val normalizedUnit = unit.trim().uppercase()
+        if (normalizedUnit.isNotEmpty() && normalizedUnit != "REL_TIME" && normalizedUnit != "ABS_TIME") {
+            Timber.w("DLNA Seek ignored unsupported unit: $unit target=$target")
+            return
+        }
         val position = parseTimeToMs(target)
+        if (position == null) {
+            Timber.w("DLNA Seek ignored invalid target: $target")
+            return
+        }
         state.position = position
         Timber.i("DLNA Seek: $target -> $position ms")
         onSeek?.invoke(position)
@@ -140,10 +173,20 @@ class DlnaMediaRenderer {
     }
 
     @Synchronized
-    fun onPlayerPosition(sessionId: Long, position: Long, duration: Long, isPlaying: Boolean) {
+    fun onPlayerPosition(
+        sessionId: Long,
+        position: Long,
+        duration: Long,
+        isPlaying: Boolean,
+        isBuffering: Boolean = false
+    ) {
         if (sessionId != mediaSessionId || state.uri.isBlank()) return
         updatePosition(position, duration)
-        if (isPlaying) setPlaying() else setPaused()
+        when {
+            isPlaying -> setPlaying()
+            isBuffering -> setTransitioning()
+            else -> setPaused()
+        }
     }
 
     fun updatePosition(position: Long, duration: Long) {
@@ -153,6 +196,10 @@ class DlnaMediaRenderer {
 
     fun setPlaying() {
         state.transportState = TransportState.PLAYING
+    }
+
+    fun setTransitioning() {
+        state.transportState = TransportState.TRANSITIONING
     }
 
     fun setStopped() {
@@ -165,20 +212,39 @@ class DlnaMediaRenderer {
         state.transportState = TransportState.PAUSED_PLAYBACK
     }
 
-    private fun parseTimeToMs(time: String): Long {
+    private fun parseTimeToMs(time: String): Long? {
+        val cleaned = time.trim()
+        if (cleaned.isEmpty() || cleaned.equals("NOT_IMPLEMENTED", ignoreCase = true) || cleaned.startsWith("-")) {
+            return null
+        }
+        val unsigned = cleaned.removePrefix("+")
         return try {
-            val parts = time.split(":")
-            if (parts.size == 3) {
-                val hours = parts[0].toLong()
-                val minutes = parts[1].toLong()
-                val seconds = parts[2].toDouble()
-                ((hours * 3600 + minutes * 60 + seconds) * 1000).toLong()
-            } else {
-                0L
+            val parts = unsigned.split(":")
+            val totalSeconds = when (parts.size) {
+                3 -> {
+                    val hours = parts[0].toLongOrNull() ?: return null
+                    val minutes = parts[1].toLongOrNull() ?: return null
+                    val seconds = parts[2].toDoubleOrNull() ?: return null
+                    if (hours < 0 || minutes < 0 || seconds < 0.0 || !seconds.isFinite()) return null
+                    hours * 3600.0 + minutes * 60.0 + seconds
+                }
+                2 -> {
+                    val minutes = parts[0].toLongOrNull() ?: return null
+                    val seconds = parts[1].toDoubleOrNull() ?: return null
+                    if (minutes < 0 || seconds < 0.0 || !seconds.isFinite()) return null
+                    minutes * 60.0 + seconds
+                }
+                1 -> {
+                    val seconds = unsigned.toDoubleOrNull() ?: return null
+                    if (seconds < 0.0 || !seconds.isFinite()) return null
+                    seconds
+                }
+                else -> return null
             }
+            (totalSeconds * 1000.0).toLong()
         } catch (e: Exception) {
             Timber.e(e, "Error parsing time: $time")
-            0L
+            null
         }
     }
 

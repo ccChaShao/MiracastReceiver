@@ -27,6 +27,7 @@ import top.jast.miracastreceiver.airplay.fitMirrorResolution
 import top.jast.miracastreceiver.airplay.orientMirrorResolution
 import top.jast.miracastreceiver.airplay.AirPlayReceiver
 import top.jast.miracastreceiver.discovery.DeviceInfoProvider
+import top.jast.miracastreceiver.dlna.DlnaCommandQueue
 import top.jast.miracastreceiver.dlna.DlnaMediaRenderer
 import top.jast.miracastreceiver.dlna.SsdpServer
 import top.jast.miracastreceiver.dlna.UpnpHttpServer
@@ -66,6 +67,7 @@ class CastReceiverService : Service() {
 
     private lateinit var airPlayReceiver: AirPlayReceiver
     private lateinit var dlnaRenderer: DlnaMediaRenderer
+    private val dlnaCommandQueue = DlnaCommandQueue<Intent>()
     private lateinit var castPlayerBridge: CastPlayerBridge
     private lateinit var googleCastReceiver: GoogleCastReceiver
     private lateinit var castPlusReceiver: top.jast.miracastreceiver.castplus.CastPlusReceiver
@@ -122,14 +124,25 @@ class CastReceiverService : Service() {
                     val position = intent.getLongExtra("position", 0L)
                     val duration = intent.getLongExtra("duration", 0L)
                     val isPlaying = intent.getBooleanExtra("is_playing", false)
+                    val isBuffering = intent.getBooleanExtra("is_buffering", false)
                     val sessionId = intent.getLongExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_DLNA_SESSION_ID, -1L)
-                    dlnaRenderer.onPlayerPosition(sessionId, position, duration, isPlaying)
+                    dlnaRenderer.onPlayerPosition(sessionId, position, duration, isPlaying, isBuffering)
                     Timber.d("Player position updated: $position / $duration")
+                }
+                top.jast.miracastreceiver.ui.PlayerActivity.ACTION_DLNA_PLAYER_READY -> {
+                    val sessionId = intent.getLongExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_DLNA_SESSION_ID, -1L)
+                    if (sessionId == dlnaRenderer.getMediaSessionId()) {
+                        dlnaCommandQueue.markReady(sessionId).forEach { queued -> sendBroadcast(queued) }
+                    }
                 }
                 ACTION_PLAYBACK_STOPPED -> {
                     val sessionId = intent.getLongExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_DLNA_SESSION_ID, -1L)
                     val releaseMedia = intent.getBooleanExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_RELEASE_DLNA_MEDIA, false)
-                    if (dlnaRenderer.onPlayerStopped(sessionId, releaseMedia)) {
+                    val mediaEnded = intent.getBooleanExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_DLNA_MEDIA_ENDED, false)
+                    if (mediaEnded && !releaseMedia && dlnaRenderer.advanceToNextUri(sessionId)) {
+                        upnpHttpServer.notifyAvTransportChanged()
+                    } else if (dlnaRenderer.onPlayerStopped(sessionId, releaseMedia)) {
+                        dlnaCommandQueue.clear(sessionId)
                         upnpHttpServer.notifyAvTransportChanged()
                     }
                 }
@@ -234,6 +247,7 @@ class CastReceiverService : Service() {
             addAction("top.jast.miracastreceiver.DISCONNECT_SENDER")
             addAction(ACTION_UPDATE_POSITION)
             addAction(ACTION_PLAYBACK_STOPPED)
+            addAction(top.jast.miracastreceiver.ui.PlayerActivity.ACTION_DLNA_PLAYER_READY)
         }
         // ContextCompat 而非直接调用：带 flags 的重载是 API 26 才有的，
         // 老电视（Android 5/6/7）上直接调会 NoSuchMethodError 闪退。
@@ -342,10 +356,15 @@ class CastReceiverService : Service() {
             val mediaSession = dlnaRenderer.getMediaSessionId()
             mainHandler.post {
                 if (stopping || mediaSession != dlnaRenderer.getMediaSessionId()) return@post
+                dlnaCommandQueue.beginSession(mediaSession)
                 val session = PlaybackSessions.begin(this, Source.DLNA) {
+                    dlnaCommandQueue.clear(mediaSession)
                     dlnaRenderer.onPlayerStopped(mediaSession, releaseMedia = true)
                     upnpHttpServer.notifyAvTransportChanged()
-                } ?: return@post
+                } ?: run {
+                    dlnaCommandQueue.clear(mediaSession)
+                    return@post
+                }
                 intent.putExtra(PlaybackSessions.EXTRA_SESSION, session.id)
                 startActivity(intent)
             }
@@ -446,7 +465,10 @@ class CastReceiverService : Service() {
             if (mediaSession != dlnaRenderer.getMediaSessionId()) return@post
             intent.putExtra(PlaybackSessions.EXTRA_SESSION, owner.id)
             intent.putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_SOURCE_TYPE, "DLNA")
-            sendBroadcast(intent)
+            intent.putExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_DLNA_SESSION_ID, mediaSession)
+            if (dlnaCommandQueue.enqueueOrReady(mediaSession, intent)) {
+                sendBroadcast(intent)
+            }
         }
     }
 
@@ -667,6 +689,7 @@ class CastReceiverService : Service() {
         airPlayReceiver.stop()
 
         // 停止 DLNA/UPnP 服务
+        dlnaCommandQueue.clear()
         ssdpServer.stop()
         upnpHttpServer.stop()
         googleCastReceiver.stop()

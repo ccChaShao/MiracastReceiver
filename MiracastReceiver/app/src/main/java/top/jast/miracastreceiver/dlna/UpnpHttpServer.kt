@@ -9,8 +9,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import timber.log.Timber
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -40,6 +40,11 @@ class UpnpHttpServer(
         var nextSequence = 0L
     }
     private val subscriptions = mutableMapOf<String, EventSubscription>()
+
+    companion object {
+        private const val MAX_HEADER_LINE_BYTES = 16 * 1024
+        private const val MAX_BODY_BYTES = 2 * 1024 * 1024
+    }
 
     fun start() {
         if (serverJob?.isActive == true) {
@@ -80,16 +85,17 @@ class UpnpHttpServer(
     private fun handleClient(socket: Socket) {
         socket.use { client ->
             try {
-                val reader = BufferedReader(InputStreamReader(client.getInputStream()))
+                client.soTimeout = 10_000
+                val input = BufferedInputStream(client.getInputStream())
                 val output = client.getOutputStream()
 
-                val requestLine = reader.readLine() ?: return
+                val requestLine = readHeaderLine(input) ?: return
                 val headers = TreeMap<String, String>(String.CASE_INSENSITIVE_ORDER)
                 var contentLength = 0
 
                 var line: String?
                 while (true) {
-                    line = reader.readLine()
+                    line = readHeaderLine(input)
                     if (line.isNullOrEmpty()) break
                     val index = line.indexOf(':')
                     if (index > 0) {
@@ -98,16 +104,14 @@ class UpnpHttpServer(
                         headers[key] = value
 
                         if (key.equals("Content-Length", ignoreCase = true)) {
-                            contentLength = value.toIntOrNull() ?: 0
+                            contentLength = value.toIntOrNull()?.coerceIn(0, MAX_BODY_BYTES) ?: 0
                         }
                     }
                 }
 
-                // 读取 body
+                // 按字节长度读取 body，避免中文 UTF-8 字符数与字节数不一致导致阻塞或截断
                 val body = if (contentLength > 0) {
-                    val buffer = CharArray(contentLength)
-                    reader.read(buffer, 0, contentLength)
-                    String(buffer)
+                    readExactBytes(input, contentLength).toString(Charsets.UTF_8)
                 } else {
                     ""
                 }
@@ -137,6 +141,34 @@ class UpnpHttpServer(
                 Timber.e(e, "Error handling UPnP client")
             }
         }
+    }
+
+    private fun readHeaderLine(input: BufferedInputStream): String? {
+        val bytes = ByteArrayOutputStream()
+        var sawAny = false
+        while (bytes.size() < MAX_HEADER_LINE_BYTES) {
+            val value = input.read()
+            if (value < 0) {
+                return if (sawAny) bytes.toByteArray().toString(Charsets.UTF_8).trimEnd('\r') else null
+            }
+            sawAny = true
+            if (value == '\n'.code) {
+                return bytes.toByteArray().toString(Charsets.UTF_8).trimEnd('\r')
+            }
+            bytes.write(value)
+        }
+        return bytes.toByteArray().toString(Charsets.UTF_8).trimEnd('\r')
+    }
+
+    private fun readExactBytes(input: BufferedInputStream, length: Int): ByteArray {
+        val buffer = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val count = input.read(buffer, offset, length - offset)
+            if (count < 0) break
+            offset += count
+        }
+        return if (offset == length) buffer else buffer.copyOf(offset)
     }
 
     fun updateDisplayName(value: String) {
@@ -201,7 +233,8 @@ class UpnpHttpServer(
             }
             "SetNextAVTransportURI" -> {
                 val uri = SoapParser.extractTagValue(body, "NextURI")
-                if (uri.isNotBlank()) renderer.setQualityUri(uri)
+                val metadata = SoapParser.extractTagValue(body, "NextURIMetaData")
+                renderer.setNextAVTransportURI(uri, metadata)
                 buildSoapResponse(action, "")
             }
             "Play" -> {
@@ -231,8 +264,9 @@ class UpnpHttpServer(
                 buildSoapResponse(action, "")
             }
             "Seek" -> {
+                val unit = SoapParser.extractTagValue(body, "Unit")
                 val target = SoapParser.extractTagValue(body, "Target")
-                renderer.seek(target)
+                renderer.seek(target, unit)
                 buildSoapResponse(action, "")
             }
             "GetTransportInfo" -> {
@@ -265,8 +299,8 @@ class UpnpHttpServer(
                     <MediaDuration>${SoapParser.formatTime(state.duration)}</MediaDuration>
                     <CurrentURI>${SoapParser.escapeXml(state.uri)}</CurrentURI>
                     <CurrentURIMetaData>${SoapParser.escapeXml(state.metadata)}</CurrentURIMetaData>
-                    <NextURI></NextURI>
-                    <NextURIMetaData></NextURIMetaData>
+                    <NextURI>${SoapParser.escapeXml(state.nextUri)}</NextURI>
+                    <NextURIMetaData>${SoapParser.escapeXml(state.nextMetadata)}</NextURIMetaData>
                     <PlayMedium>NETWORK</PlayMedium>
                     <RecordMedium>NOT_IMPLEMENTED</RecordMedium>
                     <WriteStatus>NOT_IMPLEMENTED</WriteStatus>
@@ -293,7 +327,7 @@ class UpnpHttpServer(
         }
 
         sendSoapResponse(output, response)
-        if (action in setOf("SetAVTransportURI", "Play", "Pause", "Stop", "Seek")) {
+        if (action in setOf("SetAVTransportURI", "SetNextAVTransportURI", "Play", "Pause", "Stop", "Seek")) {
             notifyAvTransportChanged()
         }
     }
@@ -436,10 +470,14 @@ class UpnpHttpServer(
         val (namespace, properties) = if (service == "AVTransport") {
             val uri = SoapParser.escapeXml(SoapParser.escapeXml(state.uri))
             val metadata = SoapParser.escapeXml(SoapParser.escapeXml(state.metadata))
+            val nextUri = SoapParser.escapeXml(SoapParser.escapeXml(state.nextUri))
+            val nextMetadata = SoapParser.escapeXml(SoapParser.escapeXml(state.nextMetadata))
             "AVT" to ("&lt;TransportState val=&quot;${state.transportState.name}&quot;/&gt;" +
                 "&lt;TransportStatus val=&quot;OK&quot;/&gt;" +
                 "&lt;AVTransportURI val=&quot;$uri&quot;/&gt;" +
                 "&lt;AVTransportURIMetaData val=&quot;$metadata&quot;/&gt;" +
+                "&lt;NextAVTransportURI val=&quot;$nextUri&quot;/&gt;" +
+                "&lt;NextAVTransportURIMetaData val=&quot;$nextMetadata&quot;/&gt;" +
                 "&lt;CurrentTrackURI val=&quot;$uri&quot;/&gt;" +
                 "&lt;CurrentTrackMetaData val=&quot;$metadata&quot;/&gt;" +
                 "&lt;NumberOfTracks val=&quot;${if (state.uri.isBlank()) 0 else 1}&quot;/&gt;" +
