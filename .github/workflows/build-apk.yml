@@ -9,12 +9,12 @@ on:
       abi:
         description: Target ABI (arm32, arm64, or universal)
         required: false
-        default: arm32
+        default: universal
         type: choice
         options:
+          - universal
           - arm32
           - arm64
-          - universal
       use_uxplay:
         description: Enable UxPlay AirPlay backend
         required: false
@@ -49,7 +49,7 @@ jobs:
       - name: Run unit tests and build Debug APK
         working-directory: MiracastReceiver
         env:
-          TARGET_ABI: ${{ inputs.abi || 'arm32' }}
+          TARGET_ABI: ${{ inputs.abi || 'universal' }}
           ENABLE_UXPLAY: ${{ github.event_name == 'workflow_dispatch' && format('{0}', inputs.use_uxplay) || 'true' }}
         run: |
           chmod +x gradlew
@@ -67,6 +67,6 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: miracast-receiver-apk-${{ inputs.abi || 'arm32' }}
+          name: miracast-receiver-apk-${{ inputs.abi || 'universal' }}
           path: MiracastReceiver/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
