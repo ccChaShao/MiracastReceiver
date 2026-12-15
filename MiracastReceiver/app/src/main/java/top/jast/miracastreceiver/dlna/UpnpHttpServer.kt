@@ -109,11 +109,19 @@ class UpnpHttpServer(
                     }
                 }
 
-                // 按字节长度读取 body，避免中文 UTF-8 字符数与字节数不一致导致阻塞或截断
-                val body = if (contentLength > 0) {
-                    readExactBytes(input, contentLength).toString(Charsets.UTF_8)
-                } else {
-                    ""
+                if (headers["Expect"]?.equals("100-continue", ignoreCase = true) == true) {
+                    output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                    output.flush()
+                }
+
+                val isChunked = headers["Transfer-Encoding"]
+                    ?.contains("chunked", ignoreCase = true) == true
+
+                // 按字节长度或 chunked 编码读取 body，避免中文 UTF-8 截断或分块请求读空
+                val body = when {
+                    isChunked -> readChunkedBody(input).toString(Charsets.UTF_8)
+                    contentLength > 0 -> readExactBytes(input, contentLength).toString(Charsets.UTF_8)
+                    else -> ""
                 }
 
                 val parts = requestLine.split(" ")
@@ -171,6 +179,29 @@ class UpnpHttpServer(
         return if (offset == length) buffer else buffer.copyOf(offset)
     }
 
+    private fun readChunkedBody(input: BufferedInputStream): ByteArray {
+        val result = ByteArrayOutputStream()
+        while (result.size() < MAX_BODY_BYTES) {
+            val sizeLine = readHeaderLine(input) ?: break
+            val chunkSize = sizeLine.substringBefore(';').trim().toIntOrNull(16) ?: break
+            if (chunkSize <= 0) {
+                while (true) {
+                    val trailer = readHeaderLine(input)
+                    if (trailer.isNullOrEmpty()) break
+                }
+                break
+            }
+            val allowed = minOf(chunkSize, MAX_BODY_BYTES - result.size())
+            if (allowed > 0) {
+                result.write(readExactBytes(input, allowed))
+            }
+            val remaining = chunkSize - allowed
+            if (remaining > 0) readExactBytes(input, remaining)
+            readHeaderLine(input)
+        }
+        return result.toByteArray()
+    }
+
     fun updateDisplayName(value: String) {
         deviceName = value
     }
@@ -198,10 +229,13 @@ class UpnpHttpServer(
     private fun handleAvTransportControl(output: OutputStream, body: String, headers: Map<String, String>) {
         val action = soapAction(headers)
         Timber.i("AVTransport action: $action")
+        if (action in setOf("SetAVTransportURI", "SetNextAVTransportURI", "Play", "Pause", "Stop", "Seek")) {
+            DlnaJumpDebugTracker.recordEvent("SOAP:$action")
+        }
 
         // 调试：打印完整请求体，帮助排查 Emby 的格式
         if (action == "SetAVTransportURI") {
-            Timber.d("SetAVTransportURI body (first 1000 chars): ${body.take(1000)}")
+            Timber.i("SetAVTransportURI body (first 400 chars): ${body.take(400)}")
         }
 
         val response = when (action) {
@@ -223,13 +257,15 @@ class UpnpHttpServer(
                     if (fallbackUri.isNotBlank()) {
                         Timber.i("Found URI via fallback: $fallbackUri")
                         renderer.setAVTransportURI(fallbackUri, metadata)
+                        buildSoapResponse(action, "")
                     } else {
-                        renderer.setAVTransportURI(uri, metadata)
+                        Timber.w("SetAVTransportURI rejected empty URI without interrupting active session")
+                        buildSoapFault("402", "Invalid Args")
                     }
                 } else {
                     renderer.setAVTransportURI(uri, metadata)
+                    buildSoapResponse(action, "")
                 }
-                buildSoapResponse(action, "")
             }
             "SetNextAVTransportURI" -> {
                 val uri = SoapParser.extractTagValue(body, "NextURI")

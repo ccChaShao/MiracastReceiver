@@ -28,6 +28,7 @@ import top.jast.miracastreceiver.airplay.orientMirrorResolution
 import top.jast.miracastreceiver.airplay.AirPlayReceiver
 import top.jast.miracastreceiver.discovery.DeviceInfoProvider
 import top.jast.miracastreceiver.dlna.DlnaCommandQueue
+import top.jast.miracastreceiver.dlna.DlnaJumpDebugTracker
 import top.jast.miracastreceiver.dlna.DlnaMediaRenderer
 import top.jast.miracastreceiver.dlna.SsdpServer
 import top.jast.miracastreceiver.dlna.UpnpHttpServer
@@ -126,7 +127,10 @@ class CastReceiverService : Service() {
                     val isPlaying = intent.getBooleanExtra("is_playing", false)
                     val isBuffering = intent.getBooleanExtra("is_buffering", false)
                     val sessionId = intent.getLongExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_DLNA_SESSION_ID, -1L)
-                    dlnaRenderer.onPlayerPosition(sessionId, position, duration, isPlaying, isBuffering)
+                    val stateChanged = dlnaRenderer.onPlayerPosition(sessionId, position, duration, isPlaying, isBuffering)
+                    if (stateChanged) {
+                        upnpHttpServer.notifyAvTransportChanged()
+                    }
                     Timber.d("Player position updated: $position / $duration")
                 }
                 top.jast.miracastreceiver.ui.PlayerActivity.ACTION_DLNA_PLAYER_READY -> {
@@ -139,10 +143,13 @@ class CastReceiverService : Service() {
                     val sessionId = intent.getLongExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_DLNA_SESSION_ID, -1L)
                     val releaseMedia = intent.getBooleanExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_RELEASE_DLNA_MEDIA, false)
                     val mediaEnded = intent.getBooleanExtra(top.jast.miracastreceiver.ui.PlayerActivity.EXTRA_DLNA_MEDIA_ENDED, false)
+                    DlnaJumpDebugTracker.recordEvent("SVC:Stopped(rel=$releaseMedia,end=$mediaEnded)")
                     if (mediaEnded && !releaseMedia && dlnaRenderer.advanceToNextUri(sessionId)) {
                         upnpHttpServer.notifyAvTransportChanged()
                     } else if (dlnaRenderer.onPlayerStopped(sessionId, releaseMedia)) {
                         dlnaCommandQueue.clear(sessionId)
+                        upnpHttpServer.notifyAvTransportChanged()
+                    } else if (mediaEnded && sessionId == dlnaRenderer.getMediaSessionId()) {
                         upnpHttpServer.notifyAvTransportChanged()
                     }
                 }
@@ -358,6 +365,7 @@ class CastReceiverService : Service() {
                 if (stopping || mediaSession != dlnaRenderer.getMediaSessionId()) return@post
                 dlnaCommandQueue.beginSession(mediaSession)
                 val session = PlaybackSessions.begin(this, Source.DLNA) {
+                    DlnaJumpDebugTracker.recordEvent("SVC:SessionReplaced")
                     dlnaCommandQueue.clear(mediaSession)
                     dlnaRenderer.onPlayerStopped(mediaSession, releaseMedia = true)
                     upnpHttpServer.notifyAvTransportChanged()

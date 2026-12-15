@@ -117,6 +117,25 @@
         tools:text="视频信息\n分辨率  1920x1080"
         tools:visibility="visible" />
 
+    <!-- Debug 跳回 0:00 诊断提示条（仅 Debug 包显示，不抢焦点） -->
+    <TextView
+        android:id="@+id/tv_debug_tips"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:layout_marginStart="24dp"
+        android:layout_marginTop="72dp"
+        android:background="@drawable/bg_stream_info"
+        android:clickable="false"
+        android:focusable="false"
+        android:fontFamily="monospace"
+        android:lineSpacingExtra="4dp"
+        android:maxWidth="640dp"
+        android:padding="16dp"
+        android:textColor="#FFE082"
+        android:textSize="15sp"
+        android:visibility="gone" />
+
     <!-- 手动旋转浮动按钮：镜像/Miracast/图片模式用（没有控制条）。点屏幕或按遥控器 OK/上下键呼出，几秒后自动隐藏 -->
     <include layout="@layout/rotate_overlay_button" />
 

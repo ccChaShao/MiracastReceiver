@@ -46,6 +46,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlaybackException
@@ -59,8 +60,11 @@ import androidx.media3.ui.SubtitleView
 import top.jast.miracastreceiver.airplay.UxPlaySubtitles
 import androidx.media3.ui.AspectRatioFrameLayout
 import top.jast.miracastreceiver.R
+import top.jast.miracastreceiver.BuildConfig
 import top.jast.miracastreceiver.cast.CastPlayerBridge
 import top.jast.miracastreceiver.airplay.StreamStats
+import top.jast.miracastreceiver.dlna.DlnaJumpDebugTracker
+import top.jast.miracastreceiver.dlna.DlnaPlaybackRecovery
 import top.jast.miracastreceiver.miracast.RtpReceiver
 import top.jast.miracastreceiver.util.AppSettings
 import kotlinx.coroutines.Dispatchers
@@ -134,6 +138,11 @@ class PlayerActivity : AppCompatActivity() {
         private val SEEK_STEP_TABLE_MS = longArrayOf(10_000L, 30_000L, 60_000L, 120_000L, 300_000L)
 
         private const val ACTION_PLAYBACK_STOPPED = "top.jast.miracastreceiver.ACTION_PLAYBACK_STOPPED"
+        private const val STATE_DLNA_SESSION_ID = "state_dlna_session_id"
+        private const val STATE_PLAYBACK_POSITION_MS = "state_playback_position_ms"
+        private const val STATE_CURRENT_INDEX = "state_current_index"
+        private const val STATE_PLAY_WHEN_READY = "state_play_when_ready"
+        private const val DEBUG_TIP_DISPLAY_MS = 20_000L
 
         private const val ROTATE_BUTTON_HIDE_DELAY_MS = 4_000L
         private val ROTATE_REVEAL_KEYS = setOf(
@@ -150,6 +159,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var progressBar: ProgressBar
     private lateinit var tvError: TextView
     private lateinit var tvStreamInfo: TextView
+    private lateinit var tvDebugTips: TextView
     private lateinit var bufferingIndicator: ProgressBar
 
     private var player: ExoPlayer? = null
@@ -198,6 +208,17 @@ class PlayerActivity : AppCompatActivity() {
     private var exoRotateTexture: TextureView? = null
     private var currentSpeed = 1f
     private var playbackSessionId = -1L
+    private var restoredPositionMs = 0L
+    private var restoredIndex = -1
+    private var restoredPlayWhenReady = true
+    private var pausedByOnStop = false
+    private var lastKnownPlaybackPositionMs = 0L
+    private var lastKnownDurationMs = 0L
+    private var dlnaRecoveryAttempts = 0
+    private var lastDlnaRecoveryAtMs = 0L
+    private var dlnaRecoveryJob: Job? = null
+    private var debugTipHideJob: Job? = null
+    private var lastPlayMediaTrigger = "onCreate"
 
     // 视频流信息面板
     private val streamInfoTracker = StreamInfoTracker()
@@ -241,9 +262,18 @@ class PlayerActivity : AppCompatActivity() {
             // a newer Cast load. Global service shutdown uses the scoped bridge too.
             if (castToken != null) return
             when (intent?.action) {
-                ACTION_PLAY -> if (isCurrentImage()) startImageSlideShow() else player?.play()
-                ACTION_PAUSE -> if (isCurrentImage()) stopImageSlideShow() else player?.pause()
+                ACTION_PLAY -> {
+                    Timber.i("DLNA control: PLAY")
+                    pausedByOnStop = false
+                    if (isCurrentImage()) startImageSlideShow() else player?.play()
+                }
+                ACTION_PAUSE -> {
+                    Timber.i("DLNA control: PAUSE")
+                    pausedByOnStop = false
+                    if (isCurrentImage()) stopImageSlideShow() else player?.pause()
+                }
                 ACTION_STOP -> {
+                    Timber.i("DLNA control: STOP source=${intent.getStringExtra(EXTRA_SOURCE_TYPE)}")
                     // A late stop from the previous protocol must not close its replacement.
                     when (intent.getStringExtra(EXTRA_SOURCE_TYPE)) {
                         "DLNA" -> if (isMirrorSession()) return
@@ -254,7 +284,19 @@ class PlayerActivity : AppCompatActivity() {
                     exitPlayer()
                 }
                 ACTION_SEEK -> {
-                    val position = intent.getLongExtra(EXTRA_SEEK_POSITION, 0L)
+                    val position = intent.getLongExtra(EXTRA_SEEK_POSITION, 0L).coerceAtLeast(0L)
+                    val fromPosition = maxOf(player?.currentPosition?.coerceAtLeast(0L) ?: 0L, lastKnownPlaybackPositionMs)
+                    val durationMs = player?.duration?.takeIf { it > 0L } ?: lastKnownDurationMs
+                    Timber.i("DLNA control: SEEK to ${position}ms (from=${fromPosition}ms)")
+                    DlnaJumpDebugTracker.recordEvent("CMD:SEEK(${position}ms)")
+                    dlnaRecoveryJob?.cancel()
+                    DlnaJumpDebugTracker.checkInPlaceJumpToZero(
+                        fromPositionMs = fromPosition,
+                        toPositionMs = position,
+                        durationMs = durationMs,
+                        trigger = "DLNA_ACTION_SEEK"
+                    )?.let { showDebugJumpTip(it) }
+                    lastKnownPlaybackPositionMs = position
                     player?.seekTo(position)
                     reportPlaybackPosition()
                 }
@@ -273,7 +315,13 @@ class PlayerActivity : AppCompatActivity() {
                 ACTION_SET_QUALITY_URL -> {
                     val uri = intent.getStringExtra(EXTRA_QUALITY_URI)
                     if (!uri.isNullOrBlank()) {
-                        val resumePositionMs = player?.currentPosition?.takeIf { it > 0L } ?: 0L
+                        val resumePositionMs = maxOf(
+                            player?.currentPosition?.takeIf { it > 0L } ?: 0L,
+                            lastKnownPlaybackPositionMs
+                        )
+                        Timber.i("DLNA control: SET_QUALITY_URL resumeAt=${resumePositionMs}ms uri=$uri")
+                        DlnaJumpDebugTracker.recordEvent("CMD:QualityURL(resume=${resumePositionMs}ms)")
+                        lastPlayMediaTrigger = "ACTION_SET_QUALITY_URL"
                         playMedia(uri, initialPositionMs = resumePositionMs)
                     }
                 }
@@ -283,8 +331,20 @@ class PlayerActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lastPlayMediaTrigger = if (savedInstanceState != null) "onCreate(recreate)" else "onCreate"
+        DlnaJumpDebugTracker.recordEvent("ACT:onCreate(recreate=${savedInstanceState != null})")
         autoRotateToFit = top.jast.miracastreceiver.util.AppSettings.isAutoRotateToFit(this)
         setContentView(R.layout.activity_player)
+        if (savedInstanceState != null) {
+            val savedDlnaSession = savedInstanceState.getLong(STATE_DLNA_SESSION_ID, -1L)
+            val currentDlnaSession = intent.getLongExtra(EXTRA_DLNA_SESSION_ID, -1L)
+            if (savedDlnaSession == currentDlnaSession) {
+                restoredPositionMs = savedInstanceState.getLong(STATE_PLAYBACK_POSITION_MS, 0L).coerceAtLeast(0L)
+                restoredIndex = savedInstanceState.getInt(STATE_CURRENT_INDEX, -1)
+                restoredPlayWhenReady = savedInstanceState.getBoolean(STATE_PLAY_WHEN_READY, true)
+                Timber.i("PlayerActivity restoring saved position=${restoredPositionMs}ms index=$restoredIndex")
+            }
+        }
 
         initViews()
         initPlayer()
@@ -304,9 +364,31 @@ class PlayerActivity : AppCompatActivity() {
         Timber.i("PlayerActivity created")
     }
 
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val savedPos = maxOf(player?.currentPosition?.coerceAtLeast(0L) ?: 0L, lastKnownPlaybackPositionMs)
+        outState.putLong(STATE_DLNA_SESSION_ID, intent.getLongExtra(EXTRA_DLNA_SESSION_ID, -1L))
+        outState.putLong(STATE_PLAYBACK_POSITION_MS, savedPos)
+        outState.putInt(STATE_CURRENT_INDEX, currentIndex)
+        outState.putBoolean(STATE_PLAY_WHEN_READY, pausedByOnStop || (player?.playWhenReady ?: true))
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        DlnaJumpDebugTracker.recordEvent("ACT:onConfigChanged(ori=${newConfig.orientation})")
+        Timber.i("PlayerActivity configuration changed without recreate: orientation=${newConfig.orientation} uiMode=${newConfig.uiMode}")
+        applyRotation()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        lastPlayMediaTrigger = "onNewIntent"
+        DlnaJumpDebugTracker.recordEvent("ACT:onNewIntent")
+        Timber.i("PlayerActivity onNewIntent source=${intent.getStringExtra(EXTRA_SOURCE_TYPE)} dlnaSession=${intent.getLongExtra(EXTRA_DLNA_SESSION_ID, -1L)}")
         setIntent(intent)
+        restoredPositionMs = 0L
+        restoredIndex = -1
+        restoredPlayWhenReady = true
         handleIntent(intent)
     }
 
@@ -319,6 +401,7 @@ class PlayerActivity : AppCompatActivity() {
         progressBar = findViewById(R.id.progress_bar)
         tvError = findViewById(R.id.tv_error)
         tvStreamInfo = findViewById(R.id.tv_stream_info)
+        tvDebugTips = findViewById(R.id.tv_debug_tips)
         bufferingIndicator = findViewById(R.id.buffering_indicator)
         btnRotateOverlay = findViewById(R.id.btn_rotate_overlay)
         btnRotateOverlay.setOnClickListener {
@@ -418,14 +501,14 @@ class PlayerActivity : AppCompatActivity() {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         updateBufferingState(playbackState == Player.STATE_BUFFERING)
                         when (playbackState) {
-                            Player.STATE_IDLE -> Timber.d("Player state: IDLE")
+                            Player.STATE_IDLE -> Timber.i("Player state: IDLE")
                             Player.STATE_BUFFERING -> {
-                                Timber.d("Player state: BUFFERING")
+                                Timber.i("Player state: BUFFERING pos=${currentPosition}ms dur=${duration}ms")
                                 tvStatus.text = getString(R.string.status_buffering)
                                 reportPlaybackPosition()
                             }
                             Player.STATE_READY -> {
-                                Timber.d("Player state: READY")
+                                Timber.i("Player state: READY pos=${currentPosition}ms dur=${duration}ms playWhenReady=$playWhenReady")
                                 tvError.visibility = View.GONE
                                 tvStatus.text = getString(R.string.playing)
                                 adaptOrientationToVideo()
@@ -433,11 +516,29 @@ class PlayerActivity : AppCompatActivity() {
                                 startProgressUpdates()
                             }
                             Player.STATE_ENDED -> {
-                                Timber.d("Player state: ENDED")
+                                Timber.i("Player state: ENDED pos=${currentPosition}ms dur=${duration}ms lastKnown=${lastKnownPlaybackPositionMs}ms")
+                                DlnaJumpDebugTracker.recordEvent("EXO:ENDED(${currentPosition}ms/${duration}ms)")
+                                if (tryRecoverPrematureDlnaEnd(this@apply)) return
                                 tvStatus.text = getString(R.string.status_finished)
-                                reportPlaybackPosition()
                                 playNextOrFinish()
                             }
+                        }
+                    }
+
+                    override fun onPositionDiscontinuity(
+                        oldPosition: Player.PositionInfo,
+                        newPosition: Player.PositionInfo,
+                        reason: Int
+                    ) {
+                        val reasonName = discontinuityReasonName(reason)
+                        Timber.i("Player discontinuity: $reasonName ${oldPosition.positionMs}ms -> ${newPosition.positionMs}ms")
+                        if (isActiveDlnaVideoSession()) {
+                            DlnaJumpDebugTracker.checkInPlaceJumpToZero(
+                                fromPositionMs = maxOf(oldPosition.positionMs, lastKnownPlaybackPositionMs),
+                                toPositionMs = newPosition.positionMs,
+                                durationMs = duration.takeIf { it > 0L } ?: lastKnownDurationMs,
+                                trigger = "ExoDiscontinuity($reasonName)"
+                            )?.let { showDebugJumpTip(it) }
                         }
                     }
 
@@ -449,6 +550,7 @@ class PlayerActivity : AppCompatActivity() {
                             playbackState == Player.STATE_READY -> getString(R.string.status_paused)
                             else -> return
                         }
+                        reportPlaybackPosition()
                     }
 
                     override fun onVideoSizeChanged(videoSize: androidx.media3.common.VideoSize) {
@@ -472,6 +574,7 @@ class PlayerActivity : AppCompatActivity() {
 
                     override fun onPlayerError(error: PlaybackException) {
                         Timber.e(error, "Player error")
+                        DlnaJumpDebugTracker.recordEvent("EXO:ERROR(code=${error.errorCode})")
                         if (isDlnaAvcDecoderError(error)) {
                             if (retryWithSoftwareAvc(this@apply, error)) return
                             updateBufferingState(false)
@@ -479,6 +582,7 @@ class PlayerActivity : AppCompatActivity() {
                             tvError.visibility = View.VISIBLE
                             return
                         }
+                        if (tryRecoverDlnaIoError(this@apply, error)) return
                         castIdleReason = "ERROR"
                         reportCastState("IDLE")
                         updateBufferingState(false)
@@ -591,6 +695,7 @@ class PlayerActivity : AppCompatActivity() {
         if (pendingSeekDeltaMs == 0L) return
         val duration = currentPlayer.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
         val target = (currentPlayer.currentPosition + pendingSeekDeltaMs).coerceIn(0L, duration)
+        DlnaJumpDebugTracker.recordEvent("ACT:RemoteSeek(${target}ms)")
         currentPlayer.seekTo(target)
         pendingSeekDeltaMs = 0L
         seekAccelerationStep = 0
@@ -723,14 +828,20 @@ class PlayerActivity : AppCompatActivity() {
 
         playlist = list.filter { it.isNotBlank() }
         playlistTitles = titles
-        currentIndex = intent?.getIntExtra(EXTRA_START_INDEX, 0)?.coerceIn(0, (playlist.size - 1).coerceAtLeast(0)) ?: 0
+        val requestedIndex = if (restoredIndex >= 0) restoredIndex else (intent?.getIntExtra(EXTRA_START_INDEX, 0) ?: 0)
+        currentIndex = requestedIndex.coerceIn(0, (playlist.size - 1).coerceAtLeast(0))
+        val initialPositionMs = restoredPositionMs
+        val initialPlayWhenReady = restoredPlayWhenReady
+        restoredPositionMs = 0L
+        restoredIndex = -1
+        restoredPlayWhenReady = true
 
         if (playlist.isNotEmpty()) {
-            playCurrent()
+            playCurrent(initialPositionMs = initialPositionMs, autoPlay = initialPlayWhenReady)
         }
     }
 
-    private fun playCurrent() {
+    private fun playCurrent(initialPositionMs: Long = 0L, autoPlay: Boolean = true) {
         mediaUri = playlist.getOrNull(currentIndex)
         mediaTitle = playlistTitles.getOrNull(currentIndex) ?: getString(R.string.title_dlna_indexed, currentIndex + 1, playlist.size)
         tvTitle.text = mediaTitle
@@ -738,7 +849,7 @@ class PlayerActivity : AppCompatActivity() {
         if (castToken == null && isImageUri(uri)) {
             showImage(uri)
         } else {
-            playMedia(uri)
+            playMedia(uri, initialPositionMs = initialPositionMs, autoPlay = autoPlay)
         }
         reportDlnaPlayerReady()
     }
@@ -902,8 +1013,23 @@ class PlayerActivity : AppCompatActivity() {
         showRotateButton(focus = false)
     }
 
-    private fun playMedia(uri: String, initialPositionMs: Long = 0L) {
-        Timber.i("Playing media: $uri")
+    private fun playMedia(uri: String, initialPositionMs: Long = 0L, autoPlay: Boolean = true) {
+        Timber.i("Playing media: $uri initialPositionMs=$initialPositionMs autoPlay=$autoPlay")
+        if (castToken == null && intent.getStringExtra(EXTRA_SOURCE_TYPE) == "DLNA") {
+            DlnaJumpDebugTracker.checkMediaStartJumpToZero(
+                uri = uri,
+                initialPositionMs = initialPositionMs,
+                trigger = lastPlayMediaTrigger
+            )?.let { showDebugJumpTip(it) }
+        }
+        lastPlayMediaTrigger = "playMedia"
+        dlnaRecoveryJob?.cancel()
+        dlnaRecoveryJob = null
+        dlnaRecoveryAttempts = 0
+        lastDlnaRecoveryAtMs = 0L
+        lastKnownPlaybackPositionMs = initialPositionMs.coerceAtLeast(0L)
+        lastKnownDurationMs = 0L
+        pausedByOnStop = false
         isMiracastSession = false
         isAirPlayMirrorSession = false
         screenOnSessionActive = true
@@ -939,13 +1065,16 @@ class PlayerActivity : AppCompatActivity() {
             } else {
                 player?.setMediaItem(mediaItem)
             }
-            player?.prepare()
             if (castToken != null) {
+                player?.prepare()
                 player?.seekTo(intent.getLongExtra(CastPlayerBridge.POSITION, 0))
                 player?.volume = intent.getFloatExtra(CastPlayerBridge.VOLUME, 1f).coerceIn(0f, 1f)
                 player?.playWhenReady = intent.getBooleanExtra(CastPlayerBridge.AUTOPLAY, true)
                 reportCastState()
-            } else player?.play()
+            } else {
+                player?.playWhenReady = autoPlay
+                player?.prepare()
+            }
             updateScreenOn()
         } catch (e: Exception) {
             screenOnSessionActive = false
@@ -1005,6 +1134,83 @@ class PlayerActivity : AppCompatActivity() {
                 showPlaybackError(getString(R.string.error_dlna_avc_decode))
                 tvError.visibility = View.VISIBLE
             }
+        }
+    }
+
+    private fun isActiveDlnaVideoSession(): Boolean {
+        return castToken == null &&
+            intent.getStringExtra(EXTRA_SOURCE_TYPE) == "DLNA" &&
+            !isMirrorSession() &&
+            !isCurrentImage() &&
+            screenOnSessionActive &&
+            !isFinishing &&
+            !isDestroyed
+    }
+
+    private fun tryRecoverPrematureDlnaEnd(endedPlayer: ExoPlayer): Boolean {
+        if (!isActiveDlnaVideoSession() || player !== endedPlayer) return false
+        val durationMs = endedPlayer.duration.takeIf { it > 0L } ?: lastKnownDurationMs
+        val resumePosMs = maxOf(endedPlayer.currentPosition.coerceAtLeast(0L), lastKnownPlaybackPositionMs)
+        val shouldRecover = DlnaPlaybackRecovery.shouldRecoverPrematureEnd(
+            isSeekable = endedPlayer.isCurrentMediaItemSeekable,
+            isLive = endedPlayer.isCurrentMediaItemLive,
+            positionMs = resumePosMs,
+            durationMs = durationMs,
+            attemptsUsed = dlnaRecoveryAttempts
+        )
+        if (!shouldRecover) return false
+        scheduleDlnaInPlaceRecovery(
+            targetPlayer = endedPlayer,
+            resumePosMs = resumePosMs,
+            seekable = true,
+            reason = "premature STATE_ENDED (${resumePosMs}ms/${durationMs}ms)"
+        )
+        return true
+    }
+
+    private fun tryRecoverDlnaIoError(failedPlayer: ExoPlayer, error: PlaybackException): Boolean {
+        if (!isActiveDlnaVideoSession() || player !== failedPlayer) return false
+        if (dlnaRecoveryAttempts >= DlnaPlaybackRecovery.MAX_RECOVERY_ATTEMPTS) return false
+        val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+        if (!DlnaPlaybackRecovery.isRecoverableIoError(error.errorCode, httpCode)) return false
+        val resumePosMs = maxOf(failedPlayer.currentPosition.coerceAtLeast(0L), lastKnownPlaybackPositionMs)
+        val seekable = failedPlayer.isCurrentMediaItemSeekable && !failedPlayer.isCurrentMediaItemLive
+        scheduleDlnaInPlaceRecovery(
+            targetPlayer = failedPlayer,
+            resumePosMs = resumePosMs,
+            seekable = seekable,
+            reason = "IO error ${error.errorCode} (http=$httpCode)"
+        )
+        return true
+    }
+
+    private fun scheduleDlnaInPlaceRecovery(
+        targetPlayer: ExoPlayer,
+        resumePosMs: Long,
+        seekable: Boolean,
+        reason: String
+    ) {
+        val attempt = dlnaRecoveryAttempts + 1
+        dlnaRecoveryAttempts = attempt
+        lastDlnaRecoveryAtMs = SystemClock.elapsedRealtime()
+        val delayMs = DlnaPlaybackRecovery.retryDelayMs(attempt)
+        val expectedIntent = intent
+        val shouldAutoPlay = targetPlayer.playWhenReady || !pausedByOnStop
+        Timber.w("DLNA in-place recovery attempt $attempt/${DlnaPlaybackRecovery.MAX_RECOVERY_ATTEMPTS} in ${delayMs}ms at ${resumePosMs}ms: $reason")
+        DlnaJumpDebugTracker.recordEvent("DLNA:Recover#$attempt(${resumePosMs}ms)")
+        tvStatus.text = getString(R.string.status_buffering)
+        updateBufferingState(true)
+        dlnaRecoveryJob?.cancel()
+        dlnaRecoveryJob = lifecycleScope.launch {
+            delay(delayMs)
+            if (player !== targetPlayer || intent !== expectedIntent || !isActiveDlnaVideoSession()) return@launch
+            if (targetPlayer.mediaItemCount == 0) return@launch
+            val items = List(targetPlayer.mediaItemCount) { targetPlayer.getMediaItemAt(it) }
+            val index = targetPlayer.currentMediaItemIndex.coerceIn(0, items.lastIndex)
+            val startPosMs = if (seekable && resumePosMs > 0L) resumePosMs else C.TIME_UNSET
+            targetPlayer.setMediaItems(items, index, startPosMs)
+            targetPlayer.playWhenReady = shouldAutoPlay
+            targetPlayer.prepare()
         }
     }
 
@@ -1598,7 +1804,10 @@ class PlayerActivity : AppCompatActivity() {
         if (playbackSessionId != -1L && !PlaybackSessions.isCurrent(playbackSessionId)) return
         isPlayerVisible = true
         if (isCurrentImage()) startImageSlideShow() else {
-            if (castToken == null) player?.play()
+            if (castToken == null && pausedByOnStop) {
+                pausedByOnStop = false
+                player?.play()
+            }
             startProgressUpdates()
         }
         if (isStreamInfoVisible) showStreamInfo()
@@ -1609,12 +1818,19 @@ class PlayerActivity : AppCompatActivity() {
         isPlayerVisible = false
         updateScreenOn()
         super.onStop()
-        if (isCurrentImage()) stopImageSlideShow() else player?.pause()
+        if (isCurrentImage()) {
+            stopImageSlideShow()
+        } else {
+            pausedByOnStop = player?.playWhenReady == true
+            player?.pause()
+        }
         stopProgressUpdates()
         // 保留 isStreamInfoVisible，回到前台时自动恢复刷新
         streamInfoJob?.cancel()
         streamInfoJob = null
-        reportPlaybackPosition()
+        if (!isChangingConfigurations) {
+            reportPlaybackPosition()
+        }
     }
 
     /** TV 屏保依据前台窗口的常亮标志，不能依赖解码器或 PlayerView 的 Surface。 */
@@ -1629,6 +1845,9 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun stopPlayback(endCastSession: Boolean = false, releaseDlnaMedia: Boolean = false) {
+        dlnaRecoveryJob?.cancel()
+        dlnaRecoveryJob = null
+        pausedByOnStop = false
         screenOnSessionActive = false
         stopImageSlideShow()
         stopProgressUpdates()
@@ -1659,10 +1878,31 @@ class PlayerActivity : AppCompatActivity() {
         val sessionId = intent.getLongExtra(EXTRA_DLNA_SESSION_ID, -1L)
         if (sessionId == -1L) return
         val currentPlayer = player ?: return
-        if (currentPlayer.playbackState == Player.STATE_IDLE) return
+        if (currentPlayer.playbackState == Player.STATE_IDLE || currentPlayer.playbackState == Player.STATE_ENDED) return
         val position = currentPlayer.currentPosition.coerceAtLeast(0L)
         val duration = currentPlayer.duration.takeIf { it > 0 } ?: 0L
-        val isBuffering = currentPlayer.playbackState == Player.STATE_BUFFERING && currentPlayer.playWhenReady
+        if (isActiveDlnaVideoSession() && lastKnownPlaybackPositionMs >= 10_000L && position <= 5_000L) {
+            DlnaJumpDebugTracker.checkInPlaceJumpToZero(
+                fromPositionMs = lastKnownPlaybackPositionMs,
+                toPositionMs = position,
+                durationMs = if (duration > 0L) duration else lastKnownDurationMs,
+                trigger = "PositionDrop"
+            )?.let { showDebugJumpTip(it) }
+        }
+        if (position > 0L) lastKnownPlaybackPositionMs = position
+        if (duration > 0L) lastKnownDurationMs = duration
+        if (isActiveDlnaVideoSession()) {
+            DlnaJumpDebugTracker.recordPlaybackProgress(mediaUri.orEmpty(), position, duration)
+        }
+        if (currentPlayer.isPlaying && dlnaRecoveryAttempts > 0 &&
+            SystemClock.elapsedRealtime() - lastDlnaRecoveryAtMs >= DlnaPlaybackRecovery.HEALTHY_PLAYBACK_RESET_MS
+        ) {
+            dlnaRecoveryAttempts = 0
+        }
+        val isBuffering = currentPlayer.playWhenReady && (
+            currentPlayer.playbackState == Player.STATE_BUFFERING ||
+                (currentPlayer.playbackState == Player.STATE_READY && !currentPlayer.isPlaying)
+            )
 
         // 发送广播以更新 DLNA renderer 状态
         val intent = Intent("top.jast.miracastreceiver.ACTION_UPDATE_POSITION").apply {
@@ -1738,6 +1978,11 @@ class PlayerActivity : AppCompatActivity() {
             Timber.e(e, "Error unregistering receiver")
         }
         stopImageSlideShow()
+        dlnaRecoveryJob?.cancel()
+        dlnaRecoveryJob = null
+        debugTipHideJob?.cancel()
+        debugTipHideJob = null
+        DlnaJumpDebugTracker.recordEvent("ACT:onDestroy(fin=$isFinishing)")
         mirrorAspectJob?.cancel()
         mirrorAspectJob = null
         streamInfoJob?.cancel()
@@ -1749,8 +1994,10 @@ class PlayerActivity : AppCompatActivity() {
         mirrorTextureSurface = null
         player?.release()
         player = null
-        reportPlaybackStopped(endCastSession = isFinishing && !castStoppedBySender)
-        Timber.i("PlayerActivity destroyed")
+        if (isFinishing) {
+            reportPlaybackStopped(endCastSession = !castStoppedBySender)
+        }
+        Timber.i("PlayerActivity destroyed (isFinishing=$isFinishing)")
     }
 
     /**
@@ -1781,6 +2028,7 @@ class PlayerActivity : AppCompatActivity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        DlnaJumpDebugTracker.markLocalBackExit()
         if (isMirrorSession()) {
             sendBroadcast(Intent("top.jast.miracastreceiver.DISCONNECT_SENDER").apply {
                 putExtra(PlaybackSessions.EXTRA_SESSION, playbackSessionId)
@@ -1790,5 +2038,28 @@ class PlayerActivity : AppCompatActivity() {
         }
         stopPlayback(endCastSession = true, releaseDlnaMedia = true)
         exitPlayer()
+    }
+
+    private fun showDebugJumpTip(tip: String) {
+        Timber.w("DLNA jump-to-zero debug tip:\n$tip")
+        if (!BuildConfig.DEBUG || isFinishing || isDestroyed) return
+        tvDebugTips.text = tip
+        tvDebugTips.visibility = View.VISIBLE
+        debugTipHideJob?.cancel()
+        debugTipHideJob = lifecycleScope.launch {
+            delay(DEBUG_TIP_DISPLAY_MS)
+            tvDebugTips.visibility = View.GONE
+        }
+    }
+
+    private fun discontinuityReasonName(reason: Int): String = when (reason) {
+        Player.DISCONTINUITY_REASON_AUTO_TRANSITION -> "AUTO_TRANSITION"
+        Player.DISCONTINUITY_REASON_SEEK -> "SEEK"
+        Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT -> "SEEK_ADJUSTMENT"
+        Player.DISCONTINUITY_REASON_SKIP -> "SKIP"
+        Player.DISCONTINUITY_REASON_REMOVE -> "REMOVE"
+        Player.DISCONTINUITY_REASON_INTERNAL -> "INTERNAL"
+        Player.DISCONTINUITY_REASON_SILENCE_SKIP -> "SILENCE_SKIP"
+        else -> "REASON_$reason"
     }
 }

@@ -1,6 +1,7 @@
 package top.jast.miracastreceiver.dlna
 
 import timber.log.Timber
+import kotlin.math.abs
 import java.util.regex.Pattern
 
 /**
@@ -33,6 +34,14 @@ class DlnaMediaRenderer {
 
     private var state = MediaState()
     private var mediaSessionId = 0L
+    private var pendingSeekPositionMs: Long? = null
+    private var pendingSeekRequestedAtMs: Long = 0L
+    internal var clockMs: () -> Long = { System.currentTimeMillis() }
+
+    companion object {
+        private const val PENDING_SEEK_GRACE_MS = 5_000L
+        private const val PENDING_SEEK_MATCH_TOLERANCE_MS = 5_000L
+    }
 
     @Synchronized
     fun getMediaSessionId(): Long = mediaSessionId
@@ -49,8 +58,27 @@ class DlnaMediaRenderer {
 
     @Synchronized
     fun setAVTransportURI(uri: String, metadata: String) {
+        val decodedUri = decodeXmlEntities(uri).trim()
+        if (decodedUri.isBlank()) {
+            DlnaJumpDebugTracker.recordEvent("DLNA:SetURI_empty_ignored")
+            Timber.w("DLNA SetAVTransportURI ignored empty URI")
+            return
+        }
+        val isActivePlayback = state.transportState == TransportState.PLAYING ||
+            state.transportState == TransportState.PAUSED_PLAYBACK ||
+            state.transportState == TransportState.TRANSITIONING
+        if (decodedUri == state.uri && isActivePlayback) {
+            if (metadata.isNotBlank()) {
+                state.metadata = metadata
+            }
+            DlnaJumpDebugTracker.recordEvent("DLNA:SetURI_dup_kept")
+            Timber.i("DLNA SetAVTransportURI duplicate active URI kept at ${state.position}ms: $decodedUri")
+            return
+        }
+        val relation = DlnaJumpDebugTracker.classifyUriRelation(state.uri, decodedUri)
+        DlnaJumpDebugTracker.recordEvent("DLNA:SetURI($relation,prev=${state.transportState.name})")
         mediaSessionId++
-        state.uri = decodeXmlEntities(uri)
+        state.uri = decodedUri
         state.metadata = metadata
         state.playlist = parsePlaylist(state.uri, metadata)
         state.currentIndex = state.playlist.indexOf(state.uri).takeIf { it >= 0 } ?: 0
@@ -58,6 +86,7 @@ class DlnaMediaRenderer {
         state.duration = 0L
         state.nextUri = ""
         state.nextMetadata = ""
+        pendingSeekPositionMs = null
         state.transportState = TransportState.STOPPED
         Timber.i("DLNA SetAVTransportURI: ${state.uri}, playlist size=${state.playlist.size}")
         onSetUri?.invoke(state.uri, metadata)
@@ -75,6 +104,7 @@ class DlnaMediaRenderer {
     @Synchronized
     fun advanceToNextUri(sessionId: Long): Boolean {
         if (sessionId != mediaSessionId || state.nextUri.isBlank()) return false
+        DlnaJumpDebugTracker.recordEvent("DLNA:AdvanceNextURI")
         val upcomingUri = state.nextUri
         val upcomingMetadata = state.nextMetadata
         setAVTransportURI(upcomingUri, upcomingMetadata)
@@ -98,7 +128,10 @@ class DlnaMediaRenderer {
         onPause?.invoke()
     }
 
+    @Synchronized
     fun stop() {
+        pendingSeekPositionMs = null
+        DlnaJumpDebugTracker.recordEvent("DLNA:Stop")
         setStopped()
         Timber.i("DLNA Stop")
         onStop?.invoke()
@@ -117,8 +150,12 @@ class DlnaMediaRenderer {
             Timber.w("DLNA Seek ignored invalid target: $target")
             return
         }
+        val previousPosition = state.position
         state.position = position
-        Timber.i("DLNA Seek: $target -> $position ms")
+        pendingSeekPositionMs = position
+        pendingSeekRequestedAtMs = clockMs()
+        DlnaJumpDebugTracker.recordEvent("DLNA:Seek($unit,$target)")
+        Timber.i("DLNA Seek: unit=$unit target=$target -> $position ms (from=$previousPosition ms)")
         onSeek?.invoke(position)
     }
 
@@ -158,6 +195,7 @@ class DlnaMediaRenderer {
     @Synchronized
     fun onPlayerStopped(sessionId: Long, releaseMedia: Boolean): Boolean {
         if (sessionId != mediaSessionId) return false
+        pendingSeekPositionMs = null
         if (releaseMedia) {
             // A previously active sender must observe an explicit Stop when the
             // TV exits or another protocol takes over. Some controllers keep
@@ -179,14 +217,32 @@ class DlnaMediaRenderer {
         duration: Long,
         isPlaying: Boolean,
         isBuffering: Boolean = false
-    ) {
-        if (sessionId != mediaSessionId || state.uri.isBlank()) return
-        updatePosition(position, duration)
+    ): Boolean {
+        if (sessionId != mediaSessionId || state.uri.isBlank()) return false
+        val previousTransportState = state.transportState
+        val effectivePosition = resolveReportedPosition(position)
+        val effectiveDuration = if (duration > 0L) duration else state.duration
+        updatePosition(effectivePosition, effectiveDuration)
         when {
             isPlaying -> setPlaying()
             isBuffering -> setTransitioning()
             else -> setPaused()
         }
+        return state.transportState != previousTransportState
+    }
+
+    private fun resolveReportedPosition(reportedPosition: Long): Long {
+        val pendingTarget = pendingSeekPositionMs ?: return reportedPosition
+        val elapsed = clockMs() - pendingSeekRequestedAtMs
+        if (abs(reportedPosition - pendingTarget) <= PENDING_SEEK_MATCH_TOLERANCE_MS) {
+            pendingSeekPositionMs = null
+            return reportedPosition
+        }
+        if (elapsed in 0..PENDING_SEEK_GRACE_MS) {
+            return pendingTarget
+        }
+        pendingSeekPositionMs = null
+        return reportedPosition
     }
 
     fun updatePosition(position: Long, duration: Long) {
@@ -288,36 +344,43 @@ object SoapParser {
     }
 
     fun extractTagValue(xml: String, tagName: String): String {
-        // 尝试多种模式匹配，提高兼容性
+        val escaped = Pattern.quote(tagName)
+        val selfClosing = Pattern.compile(
+            "<(?:[^:>\\s]+:)?$escaped(?:\\s+[^>]*)?/>",
+            Pattern.DOTALL or Pattern.CASE_INSENSITIVE
+        )
         val patterns = listOf(
-            // 标准格式：<tagName>value</tagName>
-            Pattern.compile("<$tagName>(.*?)</$tagName>", Pattern.DOTALL or Pattern.CASE_INSENSITIVE),
-            // 命名空间格式：<prefix:tagName>value</prefix:tagName>
-            Pattern.compile("<[^:>]+:$tagName>(.*?)</[^:>]+:$tagName>", Pattern.DOTALL or Pattern.CASE_INSENSITIVE),
-            // CDATA 格式：<tagName><![CDATA[value]]></tagName>
-            Pattern.compile("<$tagName><!\\[CDATA\\[(.*?)\\]\\]></$tagName>", Pattern.DOTALL or Pattern.CASE_INSENSITIVE),
-            // 属性格式（有些客户端把值放在属性里）
-            Pattern.compile("<$tagName[^>]*>\\s*<!\\[CDATA\\[(.*?)\\]\\]>\\s*</$tagName>", Pattern.DOTALL or Pattern.CASE_INSENSITIVE)
+            Pattern.compile(
+                "<$escaped(?:\\s+[^>]*)?>(.*?)</$escaped>",
+                Pattern.DOTALL or Pattern.CASE_INSENSITIVE
+            ),
+            Pattern.compile(
+                "<[^:>\\s]+:$escaped(?:\\s+[^>]*)?>(.*?)</[^:>\\s]+:$escaped>",
+                Pattern.DOTALL or Pattern.CASE_INSENSITIVE
+            )
         )
 
         for (pattern in patterns) {
             val matcher = pattern.matcher(xml)
             if (matcher.find()) {
-                val value = matcher.group(1)?.trim().orEmpty()
-                if (value.isNotEmpty()) {
-                    return value
-                }
+                return unwrapCdata(matcher.group(1)?.trim().orEmpty())
             }
         }
 
-        // 如果都没匹配到，尝试直接搜索标签名（不区分大小写）
-        val fallbackPattern = Pattern.compile("<[^>]*${tagName}[^>]*>(.*?)</[^>]*>", Pattern.DOTALL or Pattern.CASE_INSENSITIVE)
-        val fallbackMatcher = fallbackPattern.matcher(xml)
-        if (fallbackMatcher.find()) {
-            return fallbackMatcher.group(1)?.trim().orEmpty()
+        if (selfClosing.matcher(xml).find()) {
+            return ""
         }
 
         return ""
+    }
+
+    private fun unwrapCdata(value: String): String {
+        val trimmed = value.trim()
+        return if (trimmed.startsWith("<![CDATA[") && trimmed.endsWith("]]>")) {
+            trimmed.removePrefix("<![CDATA[").removeSuffix("]]>").trim()
+        } else {
+            trimmed
+        }
     }
 
     fun escapeXml(value: String): String {

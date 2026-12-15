@@ -82,7 +82,7 @@
         <!-- 投屏播放 Activity -->
         <activity
             android:name=".ui.PlayerActivity"
-            android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|smallestScreenSize"
+            android:configChanges="orientation|keyboardHidden|keyboard|navigation|touchscreen|screenSize|screenLayout|smallestScreenSize|uiMode|density|fontScale|layoutDirection|locale|mcc|mnc"
             android:exported="false"
             android:launchMode="singleTask"
             android:screenOrientation="sensorLandscape"
